@@ -1,0 +1,14 @@
+/vendor
+/.phpunit.cache
+/.phpunit.result.cache
+/.phpstan.cache
+/.pint.json
+/.env
+/.env.local
+/.env.*.local
+composer.lock
+*.log
+.DS_Store
+Thumbs.db
+*.har
+keymaster.json

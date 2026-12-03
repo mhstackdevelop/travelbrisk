@@ -1,0 +1,1335 @@
+openapi: 3.0.3
+info:
+  title: TravelBrisk Connect API
+  version: "1.0"
+  description: |
+    Direct API access to TravelBrisk's flight and hotel inventory — search,
+    price, and book against the same code and the same response format our
+    own Orchestra, OTA, B2B, and TMC applications already run on in
+    production. Build your own travel product on TravelBrisk infrastructure
+    without adopting our storefront or back-office UI.
+
+    ## Quickstart
+
+    **1. Get credentials.** An agency admin issues API clients from
+    Orchestra → Connect → API Clients. You'll get a `client_id` and a
+    `client_secret` — the secret is shown once, save it immediately.
+
+    **2. Get an access token.**
+    ```bash
+    curl -X POST https://prod.api.travelbrisk.com/oauth/token \
+      -H "Content-Type: application/json" \
+      -d '{
+        "grant_type": "client_credentials",
+        "client_id": "YOUR_CLIENT_ID",
+        "client_secret": "YOUR_CLIENT_SECRET"
+      }'
+    ```
+    Returns a bearer token valid for 1 hour. Every request after this uses
+    `Authorization: Bearer YOUR_ACCESS_TOKEN`.
+
+    **3. Search.** `POST /flights/search` or `POST /hotels/search` — both
+    are async: you get a `session_id` back immediately, then poll
+    `.../search_results` for the merged, canonical results. Every
+    source behind the scenes returns results in the exact same shape, and
+    they are searched in parallel automatically. You never choose a source,
+    and you never need to know which one answered. Hotel search needs a `DestinationCode`
+    first — get one from `POST /hotels/city_search`.
+
+    **4. Confirm, then book.** `POST /flights/confirm_availability`
+    first — its response `offer_id` is what `POST /flights/create_booking`
+    actually accepts, not the raw offer from your search results. Hotels
+    follow the same shape via `/hotels/confirm_availability` and
+    `/hotels/book`.
+
+    **4b. Settle, then finalise.** Booking is not the last step. Once you
+    have taken payment, call `POST /hotels/confirm` to create the supplier
+    order that actually holds the room, or `POST /flights/issue_ticket` to
+    issue the ticket. Nothing happens automatically — Connect has no
+    gateway of its own and cannot know when you have been paid.
+
+    **5. Retrieve, cancel, or void.** `POST /flights/booking_confirmation`
+    / `POST /hotels/booking_confirmation` to fetch full details later;
+    `POST /flights/void` for a same-day free release (check eligibility
+    first with `/flights/void_quote`), `POST /flights/cancel_booking`
+    outside that window.
+
+    ## Sandbox mode
+
+    Every API client has an `environment` of either `test` or `live`.
+
+    **A `test` client is free and needs no subscription.** Build and certify
+    your integration before paying anything — a test client reaches no real
+    inventory, so it costs us nothing to give you. An agency admin can mint
+    test credentials themselves from Orchestra → Connect → API Clients.
+    Live credentials are not self-serve: TravelBrisk releases those once
+    your integration is certified.
+
+    A `test` client never touches real GDS or hotel inventory and never
+    creates a real booking. You get mock data in the same response shape as
+    production, so code written against sandbox needs no changes to go live.
+
+    **The whole documented flow is mocked**, both products end to end:
+
+    * Flights — `search`, `search_results`, `confirm_availability`,
+      `create_booking`, `confirm_price_change`, `issue_ticket`, `void`,
+      `cancel_booking`, `booking_confirmation`
+    * Hotels — `city_search`, `search`, `search_results`,
+      `confirm_availability`, `details`, `prebook`, `book`, `confirm`,
+      `cancel_booking`, `booking_confirmation`
+
+    Sandbox searches chain exactly as live ones do: the `session_id` from a
+    search is what `search_results` reads back, and the ids each step
+    returns feed the next. Sandbox searches expire after 30 minutes and
+    test bookings are kept for 48 hours.
+
+    Free read-only lookups pass through to the live service even for a test
+    client, because they cost nothing and have no booking side effect:
+    `fare_rules`, `flight_details`, `void_quote`, `airports/*`, `countries`,
+    `airlines`, and the `logs` tracer.
+
+    ## Scopes
+
+    Each API client is granted one or more scopes. A client without
+    `flights:book`, for example, gets a `403 insufficient_scope` on
+    `/flights/create_booking` even with a valid token. Request only the
+    scopes you need when your client is issued.
+
+    ## Rate limits
+
+    Each client has its own per-minute and per-day limit (defaults: 60/min,
+    10,000/day), configurable per client. A `429` response includes a
+    `retry_after` hint.
+
+    ## Searches per booking
+
+    Separate from the rate limits above, and easy to miss because it is
+    not a per-minute cap.
+
+    Every search we run costs money at the source, so searching far more
+    than you book is limited. Your current ratio comes back on every
+    search response:
+
+    | Header | Meaning |
+    |---|---|
+    | `X-TravelBrisk-Look-To-Book` | Your searches per booking over the last 30 days |
+    | `X-TravelBrisk-Look-To-Book-Limit` | The ratio at which searches start being refused |
+    | `X-TravelBrisk-Look-To-Book-Status` | Present only when you are at `warn` or `breach` |
+
+    Over the limit, `POST /flights/search` and `POST /hotels/search`
+    return `429 look_to_book_exceeded` with your ratio and the limit. Only
+    those two count — polling `search_results` is free, because the search
+    it polls was already paid for.
+
+    A partner with very few bookings is never limited: a ratio built on
+    one booking says nothing, and a new integration should not be
+    throttled for being new.
+
+    **To stay well inside it:** cache results for the lifetime of a search
+    session rather than re-searching on every page view, and narrow dates
+    and destinations before sending rather than searching broadly and
+    filtering client-side.
+
+    ## Changing a booking
+
+    **Bookings cannot be amended.** There is no name change and no date
+    change — not a gap in this API, but a limit of what the underlying
+    hotel sources expose to us.
+
+    To correct anything on a confirmed booking, cancel it and book again.
+    The cancellation follows the rate's own policy, so a non-refundable
+    rate means a correction has a real cost, and the new booking is made
+    at whatever the rate is at that moment.
+
+    Two things follow, and they are worth building around:
+
+    * **Validate guest names before booking, not after.** A misspelling
+      caught at checkout is free; the same misspelling caught after
+      confirmation costs a cancellation fee and a re-book at a new price.
+    * **Check `CancelPolicies` on the rate before you sell it**, so you
+      know what a correction would cost before your traveller needs one.
+
+    ## Errors
+
+    Every error response is JSON with at minimum an `error` or `message`
+    field. Common cases:
+
+    | Status | Meaning |
+    |---|---|
+    | `401` | Missing or expired access token |
+    | `402` | No active TravelBrisk API subscription on this agency. Applies to `live` clients only — sandbox is free |
+    | `403` | IP not allow-listed, or the client's scopes don't cover this endpoint |
+    | `429` | Rate limit exceeded — see `retry_after`; or searches-per-booking exceeded, where `error` is `look_to_book_exceeded` |
+
+    ## Webhooks
+
+    Booking, ticketing and refund state changes are pushed to you. This is
+    the only way to learn about changes that happen outside your own API
+    calls — a refund completing, a ticket being issued — so a production
+    integration should consume webhooks rather than poll.
+
+    Register endpoints in Orchestra → Connect → Webhooks. Each endpoint
+    subscribes to whichever events you choose and gets its own signing
+    secret. Use the "Send test event" action there to fire a `test.ping`
+    at your endpoint before going live.
+
+    **Delivery.** `POST` of a JSON body, 8-second timeout. Any 2xx marks
+    the delivery successful; anything else is retried 5 times at +1, +5,
+    +30, +120 and +480 minutes (6 attempts total) before being abandoned.
+    Delivery history per endpoint is visible in Orchestra.
+
+    Endpoints must be public HTTPS URLs. URLs resolving to loopback,
+    private, link-local or multicast addresses are rejected at both
+    registration and delivery time.
+
+    **Headers.**
+
+    | Header | Meaning |
+    |---|---|
+    | `X-TravelBrisk-Signature` | HMAC-SHA256 of the raw request body, hex-encoded, keyed with your endpoint's signing secret |
+    | `X-TravelBrisk-Delivery-Id` | Unique id for this delivery attempt — also the `id` in the body |
+    | `User-Agent` | `TravelBrisk-Webhook/1.0` |
+
+    **Verify every delivery** before acting on it. Compute the HMAC over the
+    raw, unparsed body and compare in constant time:
+
+    ```php
+    $expected = hash_hmac('sha256', $rawBody, $yourSigningSecret);
+    if (!hash_equals($expected, $_SERVER['HTTP_X_TRAVELBRISK_SIGNATURE'])) {
+        http_response_code(401); exit;
+    }
+    ```
+
+    Retries reuse the same `id`, so treat it as an idempotency key and make
+    your handler safe to run twice.
+
+    **Body.**
+
+    ```json
+    {
+      "id": "WHD-XXXXXXXXXXXXXXXX",
+      "event": "hotel.booking.created",
+      "created_at": "2026-09-09T12:00:00+00:00",
+      "agency_id_code": "AG-XXXX",
+      "data": { }
+    }
+    ```
+
+    **Events.**
+
+    | Family | Events |
+    |---|---|
+    | Flights | `flight.booking.created`, `flight.booking.cancellation_requested`, `flight.booking.cancelled`, `flight.booking.voided`, `flight.ticket.issued` |
+    | Flight refunds | `flight.refund.initiated`, `flight.refund.processing`, `flight.refund.completed`, `flight.refund.failed` |
+    | Hotels | `hotel.booking.created`, `hotel.booking.cancellation_requested`, `hotel.booking.cancelled` |
+    | Hotel refunds | `hotel.refund.initiated`, `hotel.refund.completed` |
+    | Products | `product.booking.created`, `product.booking.cancelled`, `product.refund.initiated`, `product.refund.completed` |
+    | Test | `test.ping` |
+
+    `product.*` covers holiday, pilgrimage, cruise and activity bookings as
+    one family — subscribing to it gets every travel-product variant.
+
+    ## Payment and settlement
+
+    Connect does not process payment. There is no payment endpoint and no
+    card capture in this API — booking and settlement are deliberately
+    separate, so you keep your own checkout and your own payment provider.
+
+    A booking call creates the reservation with `payment_status` of
+    `AWAITING`. Settlement then happens one of two ways:
+
+    * **You collect from the traveller yourself**, through whatever gateway
+      you already use, and settle with TravelBrisk on your commercial terms.
+    * **You fund from your TravelBrisk agency wallet or credit line**, by
+      passing `funding_reservation_id_code` on the booking call. Wallet and
+      credit reservations are captured server-side automatically once the
+      booking succeeds — you do not need a separate capture call.
+
+    Settlement is what unlocks the final step, and that step is explicit on
+    both products because Connect has no gateway callback to fire on:
+
+    * **Flights** — `POST /flights/issue_ticket`. Nothing auto-tickets a
+      Connect booking.
+    * **Hotels** — `POST /hotels/confirm`, which creates the supplier order
+      and holds the room. A `hotels/book` reservation stays PENDING until
+      you call it, and a PENDING reservation is not one the property will
+      honour.
+
+    Both are idempotent. Retry a lost response rather than assuming failure.
+
+servers:
+  # 2026-09-09 — the domain migration this list was waiting on is done.
+  # Verified on this date: cert.api and prod.api both resolve and serve
+  # this spec over HTTPS with a valid certificate chain. prod.api is now
+  # the default entry (it is what "Try it" in the docs hits), cert.api is
+  # second, and the legacy travelbrisk.cloud path drops to last — still
+  # live, still supported, but no longer what a new partner integrates
+  # against. Do not remove the legacy entry without notice: existing
+  # integrations are pinned to it.
+  - url: https://prod.api.travelbrisk.com
+    description: TravelBrisk Connect — Production (live-environment credentials only)
+  - url: https://cert.api.travelbrisk.com
+    description: TravelBrisk Connect — Certification / Sandbox (test-environment credentials only)
+  - url: https://travelbrisk.cloud/api/v1/connect
+    description: TravelBrisk Connect (legacy path — supported for existing integrations; new integrations should use prod.api)
+
+security:
+  - OAuth2ClientCredentials: []
+
+components:
+  securitySchemes:
+    OAuth2ClientCredentials:
+      type: oauth2
+      description: |
+        Client-credentials flow. Exchange your client_id/client_secret at
+        POST /oauth/token for a bearer token (1 hour lifetime), then send
+        it as `Authorization: Bearer <token>` on every other call.
+      flows:
+        clientCredentials:
+          tokenUrl: https://prod.api.travelbrisk.com/oauth/token
+          scopes:
+            "flights:search": Search flights and view fare/availability detail
+            "flights:book": Create and cancel flight bookings
+            "hotels:search": Search hotels and view room/rate detail
+            "hotels:book": Create hotel bookings
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string, example: insufficient_scope }
+        message: { type: string, example: "This API client doesn't have the \"flights:book\" scope." }
+
+    Airline:
+      type: object
+      properties:
+        Code: { type: string, example: BA }
+        Name: { type: string, example: "British Airways" }
+
+    FlightSegment:
+      type: object
+      description: One flight leg. Field names are identical whichever source supplied the fare — every source maps into this exact shape.
+      properties:
+        DepartureAirport: { type: string, example: LOS }
+        DepartureAirportName: { type: string }
+        DepartureDate: { type: string, format: date, example: "2026-08-10" }
+        DepartureTime: { type: string, example: "07:00" }
+        ArrivalAirport: { type: string, example: LHR }
+        ArrivalAirportName: { type: string }
+        ArrivalDate: { type: string, format: date }
+        ArrivalTime: { type: string, example: "13:45" }
+        CabinClassCode: { type: string, example: Y }
+        CabinClassName: { type: string, example: Economy }
+        Duration: { type: string, example: "6h 15m" }
+        FlightNumber: { type: string, example: "101" }
+        StopQuantity: { type: integer, example: 0 }
+        TechnicalStops:
+          type: array
+          description: Non-passenger-facing touchdowns (refuel/crew change) distinct from a real layover — shown separately in the UI, not counted as a connection.
+          items: { type: object }
+        MarketingAirline:
+          type: array
+          items: { $ref: "#/components/schemas/Airline" }
+        OperatingAirline:
+          type: array
+          items: { $ref: "#/components/schemas/Airline" }
+        SeatsRemaining:
+          type: array
+          items:
+            type: object
+            properties:
+              Number: { type: integer, nullable: true, description: "1-9, where 9 means the GDS's own 'nine or more' cap. null when the provider doesn't return this — treat as unknown, not zero." }
+        BaggageAllowance:
+          type: object
+          properties:
+            Pieces: { type: integer }
+            Weight: { type: integer }
+            Unit: { type: string, example: KG }
+
+    PricedItinerary:
+      type: object
+      properties:
+        FareSourceCode: { type: string, description: "Pass this back verbatim to book or price-check this exact offer." }
+        SearchId: { type: string }
+        AirItinerary:
+          type: object
+          properties:
+            DirectionInd: { type: string, enum: [OneWay, RoundTrip, MultiCity] }
+            OriginDestinationOptions:
+              type: array
+              description: "Nested per sector: [sector][option].FlightSegments[]"
+              items:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    SectorSequence: { type: integer }
+                    FlightSegments:
+                      type: array
+                      items: { $ref: "#/components/schemas/FlightSegment" }
+        AirItineraryPricingInfo:
+          type: object
+          properties:
+            TotalPrice: { type: string, example: "845.00" }
+            BasePrice: { type: string }
+            Tax: { type: string }
+            CurrencyCode: { type: string, example: USD }
+            Refundable: { type: string, enum: ["true", "false"] }
+
+    FlightSearchResponse:
+      type: object
+      properties:
+        PricedItineraries:
+          type: array
+          items: { $ref: "#/components/schemas/PricedItinerary" }
+        SessionId: { type: string }
+        MinPrice: { type: string }
+        MaxPrice: { type: string }
+        sandbox: { type: boolean, description: "Present and true only when this response came from a test-environment client." }
+
+    FlightBooking:
+      type: object
+      properties:
+        confirmation_id: { type: string, example: "FLX8K2M9P" }
+        pnr: { type: string, example: "8K2M9P" }
+        booking_status: { type: string, example: Confirmed }
+        contact_email_address: { type: string, format: email }
+        sandbox: { type: boolean }
+
+    HotelRoom:
+      type: object
+      properties:
+        RoomTypeName: { type: string, example: "Standard Room" }
+        TotalFare: { type: string, example: "178.50" }
+        TotalTax: { type: string, example: "31.50" }
+        TotalPrice: { type: string, example: "210.00" }
+        MealType: { type: string, example: Room_Only }
+        IsRefundable: { type: boolean }
+        CancelPolicies:
+          type: array
+          items:
+            type: object
+            properties:
+              FromDate: { type: string, format: date, nullable: true }
+              ChargeType: { type: string, example: Fixed }
+              CancellationCharge: { type: number }
+
+    Hotel:
+      type: object
+      description: Shared shape across every hotel source.
+      properties:
+        HotelCode: { type: string, example: HTL0012345 }
+        HotelName: { type: string }
+        StarRating: { type: integer, example: 4 }
+        Currency: { type: string, example: USD }
+        Rooms:
+          type: array
+          items: { $ref: "#/components/schemas/HotelRoom" }
+
+    HotelSearchResponse:
+      type: object
+      properties:
+        HotelResult:
+          type: array
+          items: { $ref: "#/components/schemas/Hotel" }
+        MinPrice: { type: string }
+        MaxPrice: { type: string }
+        sandbox: { type: boolean }
+
+    HotelBooking:
+      type: object
+      properties:
+        confirmation_id: { type: string, example: "HTL7Q1N3X" }
+        hotel_code: { type: string }
+        booking_status: { type: string, example: Confirmed }
+        checkin_date: { type: string, format: date }
+        checkout_date: { type: string, format: date }
+        sandbox: { type: boolean }
+
+paths:
+  /oauth/token:
+    post:
+      operationId: getAccessToken
+      summary: Get Access Token
+      description: Exchange your client_id and client_secret for a bearer token, valid 1 hour.
+      security: []
+      tags: [Authentication]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [grant_type, client_id, client_secret]
+              properties:
+                grant_type: { type: string, enum: [client_credentials] }
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        "200":
+          description: A bearer token, valid 1 hour
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, example: Bearer }
+                  expires_in: { type: integer, example: 3600 }
+        "401": { description: Invalid client_id/client_secret, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
+  /flights/search:
+    post:
+      operationId: searchFlights
+      summary: Search Flights
+      description: Searches every GDS configured for your account in parallel and returns merged results in the canonical shape.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:search"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [origin, destination, departure_date, adults]
+              properties:
+                origin: { type: string, example: LOS, description: IATA airport code }
+                destination: { type: string, example: LHR }
+                departure_date: { type: string, format: date }
+                return_date: { type: string, format: date, nullable: true }
+                trip_type: { type: string, enum: [OneWay, RoundTrip, MultiCity], default: OneWay }
+                adults: { type: integer, minimum: 1, maximum: 6 }
+                children: { type: integer, minimum: 0, maximum: 4, default: 0 }
+                infants: { type: integer, minimum: 0, maximum: 4, default: 0 }
+                cabin_class: { type: string, enum: [economy, premium_economy, business, first], default: economy }
+                itineraries:
+                  type: array
+                  description: Required instead of origin/destination/departure_date for multi-city (2-6 legs, each leg's DepartureDate must be >= the previous leg's).
+                  items:
+                    type: object
+                    properties:
+                      Departure: { type: string }
+                      Destination: { type: string }
+                      DepartureDate: { type: string, format: date }
+      responses:
+        "200": { description: Search results, content: { application/json: { schema: { $ref: "#/components/schemas/FlightSearchResponse" } } } }
+        "403": { description: Insufficient scope, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "Validation error (e.g. same origin/destination, too many passengers, out-of-order multi-city dates)" }
+
+  /flights/search_results:
+    post:
+      operationId: getFlightSearchResults
+      summary: Search Results
+      description: Retrieve results for an async search session.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:search"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [search_id], properties: { search_id: { type: string } } } } }
+      responses:
+        "200": { description: Results so far, content: { application/json: { schema: { $ref: "#/components/schemas/FlightSearchResponse" } } } }
+
+  /flights/search_status/{sessionId}:
+    get:
+      operationId: getFlightSearchStatus
+      summary: Search Status
+      description: Poll search progress.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:search"] }]
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Search status }
+
+  /flights/fare_rules:
+    post:
+      operationId: getFareRules
+      summary: Fare Rules
+      description: Fare conditions for a specific offer. Free, read-only lookup — always live, even for test-environment clients.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:search"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [search_id, fare_source_code, source]
+              properties:
+                search_id: { type: string }
+                fare_source_code: { type: string }
+                sector_sequence: { type: integer }
+                source: { type: string, description: Encrypted GDS source token returned with your search results }
+      responses:
+        "200": { description: Fare rule text/HTML }
+
+  /flights/confirm_availability:
+    post:
+      operationId: confirmAvailability
+      summary: Confirm Availability
+      description: |
+        Re-verify price and seat availability, and mint the offer_id
+        create_booking needs. Required before create_booking — not optional
+        re-verification. This
+        call is what actually creates the bookable offer record; its
+        response `offer_id` is the only thing create_booking accepts (the
+        raw `fare_source_code` from search results is not directly
+        bookable). Free, read-only against the GDS — always live, even for
+        test-environment clients.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:search"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [search_id, fare_source_code, source]
+              properties:
+                search_id: { type: string, description: session_id from flights/search }
+                fare_source_code: { type: string, description: FareSourceCode from the offer in your search results }
+                sector_sequence: { type: string, description: SectorSequence from the offer's AirItinerary.OriginDestinationOptions }
+                source: { type: string, description: "Encrypted GDS source token, present alongside the offer in your search results" }
+      responses:
+        "200": { description: "Current price/availability, plus the offer_id to pass to create_booking", content: { application/json: { schema: { type: object, properties: { offer_id: { type: string }, status: { type: integer } } } } } }
+
+  /flights/flight_details:
+    post:
+      operationId: getFlightDetails
+      summary: Flight Details
+      description: Full itinerary detail for a specific offer. Free, read-only lookup — always live, even for test-environment clients.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:search"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, properties: { fare_source_code: { type: string } } } } }
+      responses:
+        "200": { description: Full itinerary detail }
+
+  /flights/create_booking:
+    post:
+      operationId: createFlightBooking
+      summary: Book Flight
+      description: |
+        Creates a PNR (reservation record) — not the same as ticketing, see
+        issue_ticket. `offer_id` must come from confirm_availability's
+        response, not directly from search results — see that endpoint's
+        description.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:book"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [offer_id, pricing, passengers, contact_email_address, contact_country_code, contact_phone_number]
+              properties:
+                offer_id: { type: string, description: From flights/confirm_availability's response — not the raw fare_source_code }
+                expected_flight_total:
+                  type: number
+                  description: |
+                    Optional but strongly recommended. The flight total you
+                    showed the traveller. If the live fare has risen by more
+                    than 0.5 above this, the booking is refused with a 409
+                    PRICE_CHANGED instead of silently billing the higher
+                    amount. A price DROP is never refused — the booking just
+                    proceeds at the lower total. Omit this and no guard runs.
+                accept_price_change:
+                  type: boolean
+                  default: false
+                  description: |
+                    Set true when re-submitting after a 409 PRICE_CHANGED to
+                    confirm the traveller accepted the new total. Skips the
+                    expected_flight_total guard for this call only.
+                pricing:
+                  type: object
+                  required: [transaction_currency]
+                  properties:
+                    transaction_currency: { type: string, example: NGN, description: Must match the currency the offer was priced in }
+                contact_email_address: { type: string, format: email, description: "Must be a real, valid-format address — the GDS validates it" }
+                contact_country_code: { type: string, example: "234" }
+                contact_phone_number: { type: string }
+                passengers:
+                  type: array
+                  items:
+                    type: object
+                    required: [passenger_type, title, first_name, last_name, nationality, gender, year_of_birth, month_of_birth, day_of_birth, passport_number, passport_expiry_date, passport_issuing_authority]
+                    properties:
+                      passenger_type: { type: string, enum: [Adult, Child, Infant] }
+                      title: { type: string, example: Mr }
+                      first_name: { type: string }
+                      middle_name: { type: string, description: Optional — safe to omit entirely }
+                      last_name: { type: string }
+                      nationality: { type: string, example: NG }
+                      gender: { type: string, enum: [Male, Female] }
+                      year_of_birth: { type: string, example: "1990" }
+                      month_of_birth: { type: string, example: "05" }
+                      day_of_birth: { type: string, example: "15" }
+                      passport_number: { type: string }
+                      passport_expiry_date: { type: string, format: date }
+                      passport_issuing_authority: { type: string, example: NG }
+      responses:
+        "200":
+          description: |
+            Either the booking succeeded, or the GDS re-priced the fare.
+            Check `status` — a 200 is NOT on its own proof of a booking.
+
+            * `status: "OK"` — booked. `pnr` and `confirmation_id` are set.
+            * `status: "PRICE_CHANGED"` — the GDS re-priced during booking.
+              No PNR was created. Resolve with `/flights/confirm_price_change`
+              (see that endpoint). This is a routine GDS event, not an error.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [OK, PRICE_CHANGED], example: OK }
+                  confirmation_id: { type: string, description: Present when status is OK }
+                  pnr: { type: string, description: Present when status is OK }
+                  tstCount: { type: integer, description: "PRICE_CHANGED only — pass back as `count` to confirm_price_change" }
+                  pricing_response: { type: object, description: PRICE_CHANGED only — the GDS's re-priced fare detail }
+        "403": { description: Insufficient scope, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409":
+          description: |
+            Fare increased beyond the `expected_flight_total` you sent, and
+            you did not send `accept_price_change: true`. No booking was made
+            and no PNR exists.
+
+            This is NOT the same as the 200 `PRICE_CHANGED` above and is not
+            resolved the same way: there is no `pricing_response` and no TST
+            here, so do NOT send it to `/flights/confirm_price_change`. Show
+            the new total to the traveller and re-submit this same call with
+            `accept_price_change: true`. Tell the two apart by `reason`,
+            which is only ever present on this 409.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: PRICE_CHANGED }
+                  message: { type: string, example: The fare for this offer has increased since you selected it. }
+                  previous_flight_total: { type: number }
+                  new_flight_total: { type: number }
+                  currency: { type: string, example: NGN }
+                  reason: { type: string, example: fare, description: Present only on this 409 — use it to distinguish from the GDS re-price }
+
+  /flights/confirm_price_change:
+    post:
+      operationId: confirmFlightPriceChange
+      summary: Confirm Re-Priced Fare
+      description: |
+        Completes a booking that `/flights/create_booking` could not finish
+        because the GDS re-priced the fare mid-booking (a 200 response with
+        `status: "PRICE_CHANGED"`). Real GDS fares re-price routinely, so a
+        production integration MUST handle this path — without it you have no
+        way to complete an affected booking.
+
+        Send the same payload you sent to `create_booking`, plus `count` set
+        to the `tstCount` from the PRICE_CHANGED response. On success this
+        creates the PNR, exactly as create_booking would have.
+
+        Do NOT call this for the 409 PRICE_CHANGED that create_booking's own
+        `expected_flight_total` guard returns — that one never reached the GDS,
+        carries no TST, and must be re-submitted to `create_booking` with
+        `accept_price_change: true` instead.
+
+        **Not supported by every source.** A source that does not re-price this way returns
+        400 `Invalid GDS source`; those suppliers do not re-price this way.
+
+        Idempotent — this creates a real PNR, so it carries the same
+        idempotency protection as create_booking. Re-sending the same
+        `Idempotency-Key` returns the original result rather than double-booking.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:book"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [offer_id, count, passengers, contact_email_address, contact_country_code, contact_phone_number]
+              properties:
+                offer_id: { type: string, description: The same offer_id you sent to create_booking }
+                count: { type: integer, description: The `tstCount` returned in the PRICE_CHANGED response }
+                accept_price_change: { type: boolean, default: true, description: Send true — the traveller has accepted the new total }
+                contact_email_address: { type: string, format: email }
+                contact_country_code: { type: string, example: "234" }
+                contact_phone_number: { type: string }
+                pricing:
+                  type: object
+                  properties:
+                    transaction_currency: { type: string, example: NGN }
+                passengers:
+                  type: array
+                  description: Identical to the create_booking passenger array — resend it unchanged.
+                  items: { type: object }
+      responses:
+        "200":
+          description: |
+            `status: "OK"` with a PNR means the booking completed at the new
+            price. `status: "ERROR"` means it could not be completed after
+            re-pricing — note this returns HTTP 200, so check `status`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [OK, ERROR] }
+                  confirmation_id: { type: string }
+                  pnr: { type: string }
+                  message: { type: string }
+        "400": { description: "Invalid GDS source — this supplier does not support the re-price flow" }
+        "403": { description: Insufficient scope, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { description: Offer not found — the offer expired before it could be confirmed }
+
+  /flights/cancel_booking:
+    post:
+      operationId: cancelFlightBooking
+      summary: Cancel Booking
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:book"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [confirmation_id], properties: { confirmation_id: { type: string } } } } }
+      responses:
+        "200": { description: Cancelled, content: { application/json: { schema: { type: object, properties: { status: { type: string }, data: { $ref: "#/components/schemas/FlightBooking" } } } } } }
+        "404": { description: No booking found with that confirmation_id }
+
+  /flights/booking_confirmation:
+    post:
+      operationId: getFlightBookingConfirmation
+      summary: Booking Details
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:book"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [confirmation_id], properties: { confirmation_id: { type: string } } } } }
+      responses:
+        "200": { description: Booking detail, content: { application/json: { schema: { type: object, properties: { status: { type: string }, data: { $ref: "#/components/schemas/FlightBooking" } } } } } }
+        "404": { description: No booking found with that confirmation_id }
+
+  /flights/void_quote:
+    post:
+      operationId: getVoidQuote
+      summary: Void Eligibility
+      description: Check whether a booking is still within its free-void window. Free, read-only lookup — always live, even for test-environment clients.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:book"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [confirmation_id], properties: { confirmation_id: { type: string } } } } }
+      responses:
+        "200": { description: Void eligibility for this booking }
+
+  /flights/void:
+    post:
+      operationId: voidFlightBooking
+      summary: Void Ticket
+      description: |
+        Void a ticket within the free-void window. A void releases the ticket free of charge within the provider's
+        void window (typically same-day) — distinct from cancel_booking,
+        which can apply outside that window and may carry a fee. Ends in
+        the same CANCELLED booking_status either way.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:book"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [confirmation_id], properties: { confirmation_id: { type: string }, reason: { type: string } } } } }
+      responses:
+        "200": { description: Voided, content: { application/json: { schema: { type: object, properties: { status: { type: string, example: OK }, message: { type: string } } } } } }
+        "404": { description: No booking found with that confirmation_id }
+
+  /flights/issue_ticket:
+    post:
+      operationId: issueFlightTicket
+      summary: Issue Ticket
+      description: |
+        Manually issue the e-ticket for a confirmed booking.
+        create_booking issues a PNR, not necessarily a ticket — a PNR is
+        the reservation record; the ticket is a separate step. Automatic
+        ticketing only happens platform-side on real payment-gateway
+        confirmation, which Connect has no equivalent of yet, so call
+        this explicitly once you've settled payment your own way.
+        pnr is required even though confirmation_id alone identifies the
+        booking — pass the same pnr create_booking returned.
+      tags: [Flights]
+      security: [{ OAuth2ClientCredentials: ["flights:book"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [confirmation_id, pnr], properties: { confirmation_id: { type: string }, pnr: { type: string } } } } }
+      responses:
+        "200": { description: "Ticket issued (or, for some provider/fare combinations, accepted for the provider's own manual-ticketing queue — check the response's own status fields)" }
+        "422": { description: Missing booking reference required by the provider }
+
+  /logs:
+    get:
+      operationId: listRequestLogs
+      summary: Recent Calls
+      description: |
+        List your recent API calls — the activity tracer. Every call you make is captured against a request_id, returned to
+        you on that call's own X-Request-Id response header. This lists
+        your recent calls (metadata only — no request/response bodies);
+        use /logs/{request_id} to pull the full trace for one specific
+        call when debugging a failure. No Orchestra login required —
+        scoped to your own agency by the same bearer token as every
+        other call here.
+      tags: [Tracing]
+      security: [{ OAuth2ClientCredentials: [] }]
+      parameters:
+        - { name: endpoint, in: query, schema: { type: string }, description: Filter by endpoint substring }
+        - { name: status_code, in: query, schema: { type: integer } }
+        - { name: date_from, in: query, schema: { type: string, format: date } }
+        - { name: date_to, in: query, schema: { type: string, format: date } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+      responses:
+        "200": { description: "Paginated list of recent calls" }
+
+  /logs/{request_id}:
+    get:
+      operationId: getRequestLog
+      summary: Call Detail
+      description: |
+        Full trace for one specific call. Returns the full (redacted) request and response body captured
+        for one request_id — credentials, passport numbers, and similar
+        sensitive fields are masked before storage, everything else is
+        exactly what was sent and received.
+      tags: [Tracing]
+      security: [{ OAuth2ClientCredentials: [] }]
+      parameters:
+        - { name: request_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "Full request/response trace" }
+        "404": { description: "No trace found for this request_id on your account" }
+
+  /hotels/city_search:
+    post:
+      operationId: searchHotelCities
+      summary: Destination Search
+      description: |
+        Typeahead destination search — resolve a DestinationCode for
+        hotels/search. Free, read-only lookup. Call this first — hotels/search needs a
+        resolved DestinationCode, not a raw city name.
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:search"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [search], properties: { search: { type: string, example: London } } } } }
+      responses:
+        "200": { description: "Matching cities/destinations, each with a code to pass as DestinationCode" }
+
+  /hotels/search:
+    post:
+      operationId: searchHotels
+      summary: Search Hotels
+      description: |
+        Async — poll hotels/search_results. Searches every hotel provider configured for your account's `api`
+        application slot and dispatches provider jobs in one call; poll
+        hotels/search_results for the merged, canonical response. Field
+        names are PascalCase, matching every internal GDS/hotel-provider
+        request shape on this platform (see the FlightSegment schema notes
+        — this is the same convention, not a typo).
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:search"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [DestinationCode, CheckIn, CheckOut, Rooms]
+              properties:
+                CityHotelName: { type: string, example: London, description: "Free-text label, cosmetic only — DestinationCode is what actually drives the search" }
+                DestinationCode: { type: string, description: From hotels/city_search's response }
+                CheckIn: { type: string, format: date }
+                CheckOut: { type: string, format: date }
+                Rooms:
+                  type: array
+                  description: One entry per room — not a room count
+                  items:
+                    type: object
+                    properties:
+                      adultsCount: { type: integer, example: 1 }
+                      childAges: { type: array, items: { type: integer }, example: [] }
+      responses:
+        "200": { description: Search dispatched, content: { application/json: { schema: { type: object, properties: { session_id: { type: string } } } } } }
+        "422": { description: No hotel provider configured for this agency's api slot }
+        "403": { description: Insufficient scope, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
+  /hotels/search_results:
+    post:
+      operationId: getHotelSearchResults
+      summary: Search Results
+      description: Retrieve results for an async search session.
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:search"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [search_id], properties: { search_id: { type: string } } } } }
+      responses:
+        "200": { description: Results so far, content: { application/json: { schema: { $ref: "#/components/schemas/HotelSearchResponse" } } } }
+        "404": { description: "Search results not found (not started yet, or already expired)" }
+
+  /hotels/confirm_availability:
+    post:
+      operationId: confirmHotelAvailability
+      summary: Confirm Availability
+      description: |
+        Re-verify a specific room/rate before booking. Free, read-only lookup — always live, even for test-environment
+        clients. Returns a fresh `hotel_search_id` — pass that (not your
+        original `search_id` from hotels/search) as `search_id` on every
+        subsequent step (hotels/details, hotels/prebook). Each step in
+        this chain hands you a new id for the next one; always use the
+        most recently returned id, not the one from hotels/search.
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:search"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [search_id, hotel_code]
+              properties:
+                search_id: { type: string, description: "From hotels/search's session_id" }
+                hotel_code: { type: string, description: "HotelResult[].HotelCode from hotels/search_results" }
+                # 2026-09-10 — hotel_source removed from the contract. It was
+                # always an optional narrowing filter (the search record
+                # already knows which source answered, and confirm_availability
+                # routes on that, not on what the caller sends), and asking a
+                # partner for it meant handing them the supplier's name in the
+                # search response so they could send it back. Requests that
+                # still include it are accepted and ignored.
+      responses:
+        "200": { description: "Current price/availability, plus a hotel_search_id for the next step", content: { application/json: { schema: { type: object, properties: { hotel_search_id: { type: string } } } } } }
+
+  /hotels/details:
+    post:
+      operationId: getHotelDetails
+      summary: Room Details
+      description: |
+        Room-level detail and rate rules for a property. Free, read-only lookup — always live, even for test-environment
+        clients. Despite the name, `search_id` here is the `hotel_search_id`
+        hotels/confirm_availability just returned, not your original
+        hotels/search session_id. Each room in the response carries its
+        own `BookingCode` — use that one (not the one from hotels/search)
+        as hotels/prebook's `booking_code`, it's a fresher hash tied to
+        this specific lookup.
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:search"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [search_id], properties: { search_id: { type: string, description: "hotel_search_id from hotels/confirm_availability" } } } } }
+      responses:
+        "200": { description: "Room and rate detail, each room carrying its own bookable BookingCode" }
+
+  /hotels/prebook:
+    post:
+      operationId: prebookHotel
+      summary: Pre-Book
+      description: |
+        Hold a specific room/rate immediately before booking. Re-validates price and availability for one specific room and
+        returns a `pre_book_id` — pass that as hotels/book's `search_id`.
+        Required step: hotels/book reads its reservation context from the
+        prebook record, not from hotels/details or hotels/search directly.
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:book"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [search_id, booking_code]
+              properties:
+                search_id: { type: string, description: "hotel_search_id from hotels/confirm_availability" }
+                booking_code: { type: string, description: "A room's BookingCode from hotels/details' response — not from hotels/search" }
+      responses:
+        "200": { description: "Held — pass pre_book_id to hotels/book as search_id", content: { application/json: { schema: { type: object, properties: { pre_book_id: { type: string } } } } } }
+        "422": { description: "Rate no longer bookable (expired hash, sold out, etc.) — re-run hotels/details for a fresh BookingCode" }
+
+  /hotels/book:
+    post:
+      operationId: createHotelBooking
+      summary: Book Hotel
+      description: |
+        Creates a PENDING reservation and a prebook hold. **This does not
+        yet hold the room.** The real supplier order is a separate step:
+        call `POST /hotels/confirm` once you have taken payment. A booking
+        left at PENDING is not a reservation the property will honour.
+
+        `hotels/cancel_booking` on a still-PENDING booking cancels it
+        locally with no supplier round-trip needed.
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:book"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [search_id, contact, pricing, guests]
+              properties:
+                search_id: { type: string, description: "pre_book_id from hotels/prebook" }
+                client_reference:
+                  type: string
+                  maxLength: 120
+                  description: |
+                    Your own booking reference. Stored against the booking and
+                    returned on every response about it, so you can reconcile
+                    our records against yours without matching on guest names
+                    and dates.
+
+                    Not required, and not checked for uniqueness — you may
+                    reuse one across a cancelled and rebooked stay.
+                  example: "ZK-2026-004417"
+                contact:
+                  type: object
+                  required: [email, country_code, phone]
+                  properties:
+                    email: { type: string }
+                    country_code: { type: string, example: "234" }
+                    phone: { type: string }
+                pricing:
+                  type: object
+                  required: [booking_currency, transaction_currency]
+                  properties:
+                    booking_currency: { type: string, example: USD }
+                    transaction_currency: { type: string, example: USD }
+                guests:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [room_number, type, title, first_name, last_name, nationality, gender, date_of_birth]
+                    properties:
+                      room_number: { type: integer, example: 1 }
+                      type: { type: string, enum: [Adult, Child] }
+                      title: { type: string, enum: [Mr, Mrs, Ms, Miss] }
+                      first_name: { type: string }
+                      last_name: { type: string }
+                      middle_name: { type: string, nullable: true }
+                      nationality: { type: string }
+                      gender: { type: string, enum: [Male, Female] }
+                      date_of_birth: { type: string, format: date }
+      responses:
+        "200": { description: Booking created (PENDING), content: { application/json: { schema: { type: object, properties: { confirmation_id: { type: string }, status: { type: string } } } } } }
+        "403": { description: Insufficient scope, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
+  /hotels/confirm:
+    post:
+      operationId: confirmHotelBooking
+      summary: Confirm Hotel Booking
+      description: |
+        Creates the real supplier order for a booking you have settled —
+        the step that actually holds the room. Until this succeeds, a
+        `hotels/book` reservation is PENDING and the property will not
+        honour it.
+
+        Call it once you have taken payment, however you took it. This is
+        deliberately explicit rather than automatic: Connect has no payment
+        gateway of its own to trigger on, so only you know when a booking
+        is paid for. It is the hotel counterpart of
+        `POST /flights/issue_ticket`.
+
+        On success the booking moves to `CONFIRMED` and its voucher to
+        `ISSUED`.
+
+        **Idempotent, and safe to retry.** Confirming an already-confirmed
+        booking returns `already_confirmed: true` and does NOT place a
+        second order with the supplier. If a response is lost in transit,
+        retry it rather than assuming the booking failed.
+
+        Sends no email to your traveller — you own that.
+
+        **Not yet supported for every hotel source.** Unsupported sources return 501, matching
+        hotels/cancel_booking.
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:book"] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmation_id]
+              properties:
+                confirmation_id: { type: string, description: From the hotels/book response }
+      responses:
+        "200":
+          description: Confirmed — the supplier order exists and the room is held.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: OK }
+                  already_confirmed: { type: boolean, description: True when this booking was already confirmed — no second supplier order was placed }
+                  booking_status: { type: string, example: CONFIRMED }
+                  voucher_status: { type: string, example: ISSUED }
+                  confirmation_id: { type: string }
+        "400": { description: The supplier refused the confirmation — see `error` }
+        "404": { description: No booking found with that confirmation_id }
+        "409": { description: The reservation is cancelled and cannot be confirmed }
+        "501": { description: Confirmation is not yet supported via Connect for this booking's hotel provider }
+
+  /hotels/booking_confirmation:
+    post:
+      operationId: getHotelBookingConfirmation
+      summary: Booking Details
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:book"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [confirmation_id], properties: { confirmation_id: { type: string } } } } }
+      responses:
+        "200": { description: Booking detail, content: { application/json: { schema: { type: object, properties: { status: { type: string }, data: { $ref: "#/components/schemas/HotelBooking" } } } } } }
+        "404": { description: No booking found with that confirmation_id }
+
+  /hotels/cancel_booking:
+    post:
+      operationId: cancelHotelBooking
+      summary: Cancel Booking
+      description: |
+        A still-PENDING booking (payment never completed) cancels locally
+        with no supplier call. A supplier-confirmed booking is cancelled
+        with the real provider — refund eligibility depends on the rate's
+        cancellation policy (see hotels/details' CancelPolicies). Not every hotel source
+        only, today; other providers return 501.
+      tags: [Hotels]
+      security: [{ OAuth2ClientCredentials: ["hotels:book"] }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [confirmation_id], properties: { confirmation_id: { type: string } } } } }
+      responses:
+        "200": { description: Cancelled }
+        "400": { description: Supplier rejected the cancellation }
+        "404": { description: No booking found with that confirmation_id }
+        "501": { description: Cancellation not yet supported via Connect for this provider }
+
+  /purse:
+    get:
+      operationId: getPurse
+      summary: Wholesale Balance
+      description: |
+        Your wholesale account: what you can spend, what is held against
+        pending bookings, and how much of your credit line is drawn.
+
+        Only relevant if you buy content from TravelBrisk. If you book on
+        your own supplier contract, this returns an empty purse and you
+        settle with your supplier directly.
+
+        **`held_now` is money that has left your balance but has not been
+        spent.** It is held against bookings that have not yet been
+        confirmed or cancelled. A cancelled booking returns it; a
+        confirmed one keeps it.
+
+        A booking is refused with `402` when `available` cannot cover it.
+        Watch `low_balance` to top up before that happens.
+      tags: [Wholesale]
+      security: [{ OAuth2ClientCredentials: [] }]
+      responses:
+        "200":
+          description: Your current wholesale position.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  currency: { type: string, example: USD, description: "Your settlement currency, fixed when the account was opened" }
+                  balance: { type: number, description: "Negative means you are drawing on credit" }
+                  credit_limit: { type: number }
+                  credit_drawn: { type: number }
+                  available: { type: number, description: "balance + credit_limit — what a booking is checked against" }
+                  held_now: { type: number, description: "Held against bookings not yet confirmed or cancelled" }
+                  active: { type: boolean }
+                  suspended_reason: { type: string, nullable: true }
+                  low_balance: { type: boolean }
+
+  /purse/transactions:
+    get:
+      operationId: getPurseTransactions
+      summary: Wholesale Transactions
+      description: |
+        Every movement on your wholesale account, newest first. Each line
+        carries the balance before and after it, so a figure can be
+        reconciled without asking us to explain it.
+
+        Filter with `from`, `to` and `entry_type`.
+      tags: [Wholesale]
+      security: [{ OAuth2ClientCredentials: [] }]
+      parameters:
+        - { in: query, name: from, schema: { type: string, format: date } }
+        - { in: query, name: to, schema: { type: string, format: date } }
+        - { in: query, name: entry_type, schema: { type: string, enum: [topup, booking_hold, booking_capture, release, refund, credit_repayment, adjustment_debit, adjustment_credit, deposit] } }
+        - { in: query, name: per_page, schema: { type: integer, default: 50, maximum: 200 } }
+      responses:
+        "200":
+          description: A page of ledger lines.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        ledger_id_code: { type: string }
+                        entry_type: { type: string, example: booking_capture }
+                        amount: { type: number, description: "Signed — negative took money out" }
+                        currency: { type: string }
+                        balance_before: { type: number }
+                        balance_after: { type: number }
+                        booking_id_code: { type: string, nullable: true, description: "The booking this movement relates to" }
+                        reference: { type: string, nullable: true }
+                        created_at: { type: string, format: date-time }
+
+  /airports/search:
+    post:
+      operationId: searchAirports
+      summary: Airport Search
+      description: Search airports by name or code. Free, read-only lookup. Minimum 2 characters.
+      tags: [Reference data]
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [search], properties: { search: { type: string, example: Lagos } } } } }
+      responses:
+        "200": { description: Matching airports }
+
+  /airports/search_by_city:
+    post:
+      operationId: searchAirportsByCity
+      summary: Airports by City
+      description: Find airports serving a city (city-aware variant). Free, read-only lookup. Minimum 2 characters.
+      tags: [Reference data]
+      security: []
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [search], properties: { search: { type: string, example: Lagos } } } } }
+      responses:
+        "200": { description: Matching airports }
+
+  /airlines:
+    get:
+      operationId: listAirlines
+      summary: Airlines
+      description: Full airline list — IATA code + name. Free, read-only lookup. No search parameter — returns the full catalog.
+      tags: [Reference data]
+      security: []
+      responses:
+        "200": { description: "Every airline, e.g. [{ airline_code: \"BA\", airline_name: \"British Airways\" }]" }
+
+  /countries:
+    get:
+      operationId: listCountries
+      summary: Countries
+      tags: [Reference data]
+      security: []
+      responses:
+        "200": { description: Country list }

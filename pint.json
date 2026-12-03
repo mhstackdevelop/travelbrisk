@@ -1,0 +1,16 @@
+{
+    "preset": "laravel",
+    "rules": {
+        "ordered_imports": {
+            "imports_order": [
+                "const",
+                "function",
+                "class"
+            ],
+            "sort_algorithm": "alpha"
+        },
+        "php_unit_test_case_static_method_calls": {
+            "call_type": "this"
+        }
+    }
+}
